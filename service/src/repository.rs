@@ -2,7 +2,6 @@ use crate::error::Error;
 use ouisync::{Registration, Repository, RepositoryId};
 use ouisync_macros::api;
 use serde::{Deserialize, Serialize};
-use slab::Slab;
 use std::{
     collections::{BTreeMap, btree_map::Entry},
     fmt, mem,
@@ -19,7 +18,8 @@ pub(crate) struct RepositorySet {
 }
 
 struct Inner {
-    repos: Slab<RepositoryHolder>,
+    repos: BTreeMap<usize, RepositoryHolder>,
+    next_handle: usize,
     index: BTreeMap<PathBuf, usize>,
 }
 
@@ -27,7 +27,8 @@ impl RepositorySet {
     pub fn new() -> Self {
         Self {
             inner: RwLock::new(Inner {
-                repos: Slab::new(),
+                repos: BTreeMap::new(),
+                next_handle: 0,
                 index: BTreeMap::new(),
             }),
         }
@@ -42,7 +43,14 @@ impl RepositorySet {
 
         match inner.index.entry(holder.path().to_owned()) {
             Entry::Vacant(entry) => {
-                let handle = inner.repos.insert(holder);
+                // A client may still hold a handle after removal. Never let it
+                // address a different repository for the lifetime of the daemon.
+                let handle = inner.next_handle;
+                let Some(next) = handle.checked_add(1) else {
+                    return Err(holder);
+                };
+                inner.next_handle = next;
+                inner.repos.insert(handle, holder);
                 entry.insert(handle);
                 Ok(RepositoryHandle(handle))
             }
@@ -58,7 +66,7 @@ impl RepositorySet {
         let mut inner = self.inner.write().unwrap();
         let inner = &mut *inner;
 
-        let old_holder = inner.repos.get_mut(handle.0)?;
+        let old_holder = inner.repos.get_mut(&handle.0)?;
 
         match inner.index.entry(holder.path.clone()) {
             Entry::Vacant(entry) => {
@@ -81,7 +89,7 @@ impl RepositorySet {
     pub fn remove(&self, handle: RepositoryHandle) -> Option<RepositoryHolder> {
         let mut inner = self.inner.write().unwrap();
 
-        let holder = inner.repos.try_remove(handle.0)?;
+        let holder = inner.repos.remove(&handle.0)?;
         inner.index.remove(holder.path());
 
         Some(holder)
@@ -92,7 +100,7 @@ impl RepositorySet {
     where
         F: FnOnce(&RepositoryHolder) -> R,
     {
-        self.inner.read().unwrap().repos.get(handle.0).map(f)
+        self.inner.read().unwrap().repos.get(&handle.0).map(f)
     }
 
     pub fn find_by_path(&self, path: &Path) -> Option<RepositoryHandle> {
@@ -118,7 +126,7 @@ impl RepositorySet {
                 .repos
                 .iter()
                 .filter(|(_, holder)| holder.path().to_string_lossy().contains(pattern))
-                .map(|(handle, _)| RepositoryHandle(handle)),
+                .map(|(handle, _)| RepositoryHandle(*handle)),
         )
     }
 
@@ -130,7 +138,7 @@ impl RepositorySet {
             .repos
             .iter()
             .find(|(_, holder)| holder.repository().secrets().id() == id)
-            .map(|(handle, _)| RepositoryHandle(handle))
+            .map(|(handle, _)| RepositoryHandle(*handle))
     }
 
     pub fn get_repository(&self, handle: RepositoryHandle) -> Option<Arc<Repository>> {
@@ -161,7 +169,7 @@ impl RepositorySet {
             .filter_map(|handle| {
                 inner
                     .repos
-                    .get(handle)
+                    .get(&handle)
                     .map(|holder| f(RepositoryHandle(handle), holder))
             })
             .collect()
@@ -179,7 +187,7 @@ impl RepositorySet {
         inner
             .index
             .extract_if(.., |path, _| path.starts_with(prefix))
-            .filter_map(|(_, key)| inner.repos.try_remove(key))
+            .filter_map(|(_, key)| inner.repos.remove(&key))
             .collect()
     }
 
@@ -325,6 +333,34 @@ mod tests {
     use crate::test_utils;
 
     use super::*;
+
+    #[tokio::test]
+    async fn removed_handle_never_resolves_to_another_repository() {
+        let temp_dir = TempDir::new().unwrap();
+        let repos = RepositorySet::new();
+
+        async fn insert(repos: &RepositorySet, path: PathBuf) -> RepositoryHandle {
+            let repo = Repository::create(
+                &RepositoryParams::new(&path),
+                Access::WriteUnlocked {
+                    secrets: WriteSecrets::random(),
+                },
+            )
+            .await
+            .unwrap();
+            repos
+                .try_insert(RepositoryHolder::new(path, repo))
+                .ok()
+                .unwrap()
+        }
+
+        let removed = insert(&repos, temp_dir.path().join("a")).await;
+        repos.remove(removed).unwrap().close().await.unwrap();
+        let current = insert(&repos, temp_dir.path().join("b")).await;
+        assert_ne!(removed, current);
+        assert!(repos.get_repository(removed).is_none());
+        assert!(repos.get_repository(current).is_some());
+    }
 
     #[tokio::test]
     async fn drain() {

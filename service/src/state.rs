@@ -642,6 +642,12 @@ impl State {
             .map(|handle, holder| (holder.path().to_owned(), handle))
     }
 
+    /// Whether a removed repository handle can never address another repository.
+    #[api]
+    pub fn session_has_stable_repository_handles(&self) -> bool {
+        true
+    }
+
     /// Copy file or directory into, from or between repositories
     ///
     /// - `src_repo`: Name of the repository from which file will be copied.
