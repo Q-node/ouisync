@@ -13,7 +13,10 @@ use scoped_task::{self, ScopedJoinHandle};
 use sqlx::Row;
 use std::{
     collections::{BTreeMap, HashMap, HashSet, btree_map, hash_map::Entry},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, SystemTime},
 };
 use tokio::{select, sync::watch, time::sleep};
@@ -49,7 +52,8 @@ use tracing::{Instrument, Span};
 pub(crate) struct BlockExpirationTracker {
     shared: Arc<BlockingMutex<Shared>>,
     watch_tx: uninitialized_watch::Sender<()>,
-    block_expiration_tx: watch::Sender<Duration>,
+    block_expiration_tx: watch::Sender<Option<Duration>>,
+    active: AtomicBool,
     _task: ScopedJoinHandle<()>,
 }
 
@@ -71,7 +75,7 @@ impl BlockExpirationTracker {
         let shared = Arc::new(BlockingMutex::new(shared));
 
         let (watch_tx, watch_rx) = uninitialized_watch::channel();
-        let (block_expiration_tx, block_expiration_rx) = watch::channel(block_expiration);
+        let (block_expiration_tx, block_expiration_rx) = watch::channel(Some(block_expiration));
 
         let _task = scoped_task::spawn({
             let shared = shared.clone();
@@ -98,11 +102,16 @@ impl BlockExpirationTracker {
             shared,
             watch_tx,
             block_expiration_tx,
+            active: AtomicBool::new(true),
             _task,
         })
     }
 
     pub fn handle_block_update(&self, block_id: &BlockId, is_missing: bool) {
+        if !self.active.load(Ordering::Acquire) {
+            return;
+        }
+
         // Not inlining these lines to call `SystemTime::now()` only once the `lock` is acquired.
         let mut lock = self.shared.lock().unwrap();
         lock.insert_block(block_id, SystemTime::now());
@@ -114,10 +123,18 @@ impl BlockExpirationTracker {
     }
 
     pub fn set_block_expiration(&self, expiration_time: Duration) {
-        self.block_expiration_tx.send(expiration_time).unwrap_or(());
+        self.block_expiration_tx
+            .send(Some(expiration_time))
+            .unwrap_or(());
     }
 
-    pub fn block_expiration(&self) -> Duration {
+    pub fn disable_expiration(&self) {
+        self.active.store(false, Ordering::Release);
+        self.block_expiration_tx.send(None).unwrap_or(());
+        self.watch_tx.send(()).unwrap_or(());
+    }
+
+    pub fn block_expiration(&self) -> Option<Duration> {
         *self.block_expiration_tx.borrow()
     }
 
@@ -286,7 +303,7 @@ async fn run_task(
     shared: Arc<BlockingMutex<Shared>>,
     pool: db::Pool,
     mut watch_rx: uninitialized_watch::Receiver<()>,
-    mut expiration_time_rx: watch::Receiver<Duration>,
+    mut expiration_time_rx: watch::Receiver<Option<Duration>>,
     block_download_tracker: BlockDownloadTracker,
     client_reload_index_tx: broadcast_hash_set::Sender<PublicKey>,
 ) -> Result<(), Error> {
@@ -310,7 +327,9 @@ async fn run_task(
     }
 
     loop {
-        let expiration_time = *expiration_time_rx.borrow();
+        let Some(expiration_time) = *expiration_time_rx.borrow() else {
+            return Ok(());
+        };
 
         let (ts, block_id) = {
             enum Enum {
@@ -386,13 +405,16 @@ async fn run_task(
 
         let mut tx = pool.begin_write().await?;
 
-        if !leaf_node::set_expired_if_present(&mut tx, &block_id).await? {
-            return Ok(());
+        let expired = leaf_node::set_expired_if_present(&mut tx, &block_id).await?;
+        if expired {
+            if expiration_time_rx.borrow().is_none() {
+                return Ok(());
+            }
+
+            block::remove(&mut tx, &block_id).await?;
+
+            tx.commit().await?;
         }
-
-        block::remove(&mut tx, &block_id).await?;
-
-        tx.commit().await?;
 
         shared.lock().unwrap().remove_block(&block_id);
     }

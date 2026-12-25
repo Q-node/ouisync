@@ -114,26 +114,27 @@ impl Store {
     ) -> Result<(), Error> {
         let mut tracker_lock = self.block_expiration_tracker.write().unwrap();
 
-        if let Some(tracker) = &*tracker_lock {
-            if let Some(expiration) = expiration {
-                tracker.set_block_expiration(expiration);
+        match expiration {
+            Some(expiration) => {
+                if let Some(tracker) = &*tracker_lock {
+                    tracker.set_block_expiration(expiration);
+                } else {
+                    let tracker = BlockExpirationTracker::enable_expiration(
+                        self.db.clone(),
+                        expiration,
+                        block_download_tracker,
+                        self.client_reload_index_tx.clone(),
+                    )?;
+
+                    *tracker_lock = Some(Arc::new(tracker));
+                }
             }
-            return Ok(());
+            None => {
+                if let Some(tracker) = tracker_lock.take() {
+                    tracker.disable_expiration();
+                }
+            }
         }
-
-        let Some(expiration) = expiration else {
-            // Tracker is `None` so we're good.
-            return Ok(());
-        };
-
-        let tracker = BlockExpirationTracker::enable_expiration(
-            self.db.clone(),
-            expiration,
-            block_download_tracker,
-            self.client_reload_index_tx.clone(),
-        )?;
-
-        *tracker_lock = Some(Arc::new(tracker));
 
         Ok(())
     }
@@ -143,7 +144,7 @@ impl Store {
             .read()
             .unwrap()
             .as_ref()
-            .map(|tracker| tracker.block_expiration())
+            .and_then(|tracker| tracker.block_expiration())
     }
 
     pub fn last_block_expiration_time(&self) -> Option<SystemTime> {

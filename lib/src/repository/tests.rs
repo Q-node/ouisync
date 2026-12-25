@@ -431,6 +431,42 @@ async fn create_file_with_content(repo: &Repository, path: &str, content: &[u8])
 }
 
 #[tokio::test]
+async fn disable_block_expiration() {
+    let (_base_dir, repo) = setup().await;
+    let content = random_bytes(BLOCK_SIZE - blob::HEADER_SIZE);
+
+    create_file_with_content(&repo, "a.txt", &content).await;
+    let block_count = repo.count_blocks().await.unwrap();
+    assert!(block_count > 0);
+
+    let expiration = Duration::from_millis(500);
+    repo.set_block_expiration(Some(expiration)).await.unwrap();
+    assert_eq!(repo.block_expiration(), Some(expiration));
+
+    time::sleep(Duration::from_millis(200)).await;
+    repo.set_block_expiration(None).await.unwrap();
+    assert_eq!(repo.block_expiration(), None);
+    assert_eq!(repo.last_block_expiration_time(), None);
+
+    time::sleep(Duration::from_millis(700)).await;
+
+    assert_eq!(repo.count_blocks().await.unwrap(), block_count);
+    assert_eq!(read_file(&repo, "a.txt").await, content);
+
+    repo.set_block_expiration(Some(expiration)).await.unwrap();
+    assert_eq!(repo.block_expiration(), Some(expiration));
+
+    let deadline = time::Instant::now() + Duration::from_secs(10);
+    while repo.count_blocks().await.unwrap() != 0 {
+        assert!(
+            time::Instant::now() < deadline,
+            "timeout waiting for blocks to expire"
+        );
+        time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
 async fn move_file_onto_non_existing_entry() {
     let (_base_dir, repo) = setup().await;
 
